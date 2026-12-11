@@ -30,6 +30,7 @@ mod external;
 mod graph;
 use graph::assemble_schema_graph;
 mod include;
+pub(crate) mod k8s;
 mod mongo;
 mod mssql;
 mod mysql;
@@ -49,6 +50,7 @@ mod sqlite;
 mod ssh;
 pub(crate) mod ssm;
 mod tunnel;
+pub use k8s::{K8sResourceKind, K8sTunnel};
 pub use ssm::helper as ssm_helper;
 pub use ssm::{ConnectAttempt, ConnectGuard, SsmTunnel};
 mod target;
@@ -1279,6 +1281,7 @@ pub(super) fn server_from_url(url: &str, engine: &str) -> Result<ServerConfig, S
         // Same reason: a URL has nowhere to say it either.
         ssm: None,
         proxy: None,
+        kubernetes: None,
         ssh: None,
         schema: None,
         time_zone: None,
@@ -1391,6 +1394,7 @@ pub struct ServerConfig {
     pub ssh: Option<SshTunnel>,
     pub ssm: Option<SsmTunnel>,
     pub proxy: Option<proxy::Proxy>,
+    pub kubernetes: Option<K8sTunnel>,
     /// The schema unqualified names resolve in first, where
     /// [`Target::picks_schema`]. None leaves the server's
     /// `search_path` alone.
@@ -1435,13 +1439,18 @@ pub fn check_time_zone(zone: &str) -> Result<(), String> {
 
 impl ServerConfig {
     pub fn has_tunnel(&self) -> bool {
-        self.ssh.is_some() || self.ssm.is_some() || self.proxy.is_some()
+        self.ssh.is_some()
+            || self.ssm.is_some()
+            || self.proxy.is_some()
+            || self.kubernetes.is_some()
     }
 
     /// What a refusal calls the way in, where [`Self::has_tunnel`].
     pub(super) fn transport(&self) -> &'static str {
         if self.proxy.is_some() {
             "a proxy"
+        } else if self.kubernetes.is_some() {
+            "a Kubernetes port forward"
         } else if self.ssm.is_some() {
             "an SSM tunnel"
         } else {
@@ -1450,6 +1459,9 @@ impl ServerConfig {
     }
 
     pub fn endpoint(&self) -> String {
+        if let Some(kubernetes) = &self.kubernetes {
+            return kubernetes.endpoint();
+        }
         match self.port {
             Some(port) => format!("{}:{port}", self.host),
             None => self.host.clone(),
@@ -1606,6 +1618,13 @@ impl ConnectionConfig {
         match self {
             Self::External(external) => external.proxy.as_mut(),
             _ => self.server_mut()?.proxy.as_mut(),
+        }
+    }
+
+    pub fn kubernetes(&self) -> Option<&K8sTunnel> {
+        match self {
+            Self::External(external) => external.kubernetes.as_ref(),
+            _ => self.server()?.kubernetes.as_ref(),
         }
     }
 
@@ -1853,6 +1872,12 @@ impl ConnectionConfig {
                 .map(|ssm| format!("ssm {} {:?} {:?}", ssm.target, ssm.region, ssm.profile)),
             self.proxy()
                 .map(|proxy| format!("proxy {}:{}", proxy.host, proxy.port)),
+            self.kubernetes().map(|k8s| {
+                format!(
+                    "k8s {} {} {:?} {} {}",
+                    k8s.context, k8s.namespace, k8s.resource_kind, k8s.resource, k8s.remote_port
+                )
+            }),
         ];
         let place: Vec<String> = match self {
             Self::Postgres(PostgresConfig { server, service }) => vec![
@@ -1959,7 +1984,12 @@ pub enum Connection {
 
 impl Connection {
     pub fn open(config: ConnectionConfig) -> Result<Self, DbError> {
-        tunnel::selected(config.ssh(), config.ssm(), config.proxy())?;
+        tunnel::selected(
+            config.ssh(),
+            config.ssm(),
+            config.proxy(),
+            config.kubernetes(),
+        )?;
         match config {
             ConnectionConfig::Postgres(postgres) => postgres
                 .resolved()
@@ -6703,6 +6733,30 @@ mod tests {
                 ..ServerConfig::default()
             }))
         );
+    }
+
+    #[test]
+    fn a_kubernetes_tunnel_retargets_on_destination_not_tool_paths() {
+        let k8s = |change: fn(&mut K8sTunnel)| {
+            let mut tunnel = k8s::test_tunnel();
+            change(&mut tunnel);
+            ConnectionConfig::postgres(ServerConfig {
+                host: "localhost".into(),
+                port: Some(tunnel.remote_port),
+                kubernetes: Some(tunnel),
+                ..ServerConfig::default()
+            })
+        };
+        let base = k8s(|_| {});
+        assert_eq!(base.endpoint(), "db/pg-rw:5432");
+        assert!(!base.retargets(&k8s(|k| k.kubeconfig = Some("/tmp/kc".into()))));
+        assert!(!base.retargets(&k8s(|k| k.kubectl = Some("/usr/local/bin/kubectl".into()))));
+        assert!(base.needs_reconnect(&k8s(|k| k.kubeconfig = Some("/tmp/kc".into()))));
+        assert!(base.retargets(&k8s(|k| k.context = "staging".into())));
+        assert!(base.retargets(&k8s(|k| k.namespace = "other".into())));
+        assert!(base.retargets(&k8s(|k| k.resource_kind = K8sResourceKind::Pod)));
+        assert!(base.retargets(&k8s(|k| k.resource = "pg-ro".into())));
+        assert!(base.retargets(&k8s(|k| k.remote_port = 5433)));
     }
 
     #[test]

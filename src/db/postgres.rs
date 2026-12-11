@@ -681,6 +681,7 @@ pub fn config_from_url(url: &str) -> Result<PostgresConfig, String> {
             statement_timeout: 0,
             ssm: None,
             proxy: None,
+            kubernetes: None,
             ssh: None,
             schema: None,
             time_zone: None,
@@ -912,6 +913,13 @@ pub fn ssh_socket_error(server: &ServerConfig) -> Option<String> {
         return Some(
             "A Unix socket (a Host starting with /) is reached over SSH only, never through a \
              proxy."
+                .into(),
+        );
+    }
+    if server.kubernetes.is_some() && server.host.starts_with('/') {
+        return Some(
+            "A Unix socket (a Host starting with /) is reached over SSH only, never through a \
+             Kubernetes port forward."
                 .into(),
         );
     }
@@ -3403,6 +3411,7 @@ mod tests {
             statement_timeout: 0,
             ssm: None,
             proxy: None,
+            kubernetes: None,
             ssh: None,
             schema: None,
             time_zone: None,
@@ -3451,6 +3460,7 @@ mod tests {
             statement_timeout: 0,
             ssm: None,
             proxy: None,
+            kubernetes: None,
             ssh: None,
             schema: None,
             time_zone: None,
@@ -4849,6 +4859,17 @@ mod tests {
         };
         let error = ssh_socket_error(&server).unwrap();
         assert!(error.contains("never through a proxy"), "{error}");
+
+        let k8s_server = ServerConfig {
+            host: "/var/run/postgresql".into(),
+            kubernetes: Some(crate::db::k8s::test_tunnel()),
+            ..config()
+        };
+        let error = ssh_socket_error(&k8s_server).unwrap();
+        assert!(
+            error.contains("never through a Kubernetes port forward"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -4911,6 +4932,7 @@ mod tests {
                     statement_timeout: 0,
                     ssm: None,
                     proxy: None,
+                    kubernetes: None,
                     ssh: None,
                     schema: None,
                     time_zone: None,

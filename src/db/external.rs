@@ -88,6 +88,7 @@ pub struct ExternalConfig {
     pub ssh: Option<SshTunnel>,
     pub ssm: Option<super::SsmTunnel>,
     pub proxy: Option<super::proxy::Proxy>,
+    pub kubernetes: Option<super::K8sTunnel>,
 }
 
 /// By hand, so no `{:?}` prints the password, nor the connection string, which
@@ -101,6 +102,7 @@ impl fmt::Debug for ExternalConfig {
             .field("statement_timeout", &self.statement_timeout)
             .field("ssh", &self.ssh)
             .field("proxy", &self.proxy)
+            .field("kubernetes", &self.kubernetes)
             .finish_non_exhaustive()
     }
 }
@@ -164,6 +166,7 @@ impl Connection {
             config.ssh.as_ref(),
             config.ssm.as_ref(),
             config.proxy.as_ref(),
+            config.kubernetes.as_ref(),
         )? {
             Some(transport) => Some((
                 transport,
@@ -1202,6 +1205,7 @@ mod tests {
             statement_timeout: 0,
             ssm: None,
             proxy: None,
+            kubernetes: None,
             ssh: None,
         }
     }
